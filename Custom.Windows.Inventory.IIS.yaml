@@ -1,0 +1,387 @@
+name: Custom.Windows.Inventory.IIS
+author: Codex
+type: CLIENT
+description: |
+  Inventory full Windows IIS installations across a fleet, including stopped
+  services. Uses native VQL only: registry reads, WMI service enumeration,
+  process enumeration and bounded file globs. Does not execute PowerShell,
+  change configuration, upload files or make HTTP requests.
+
+  Inventory returns one row per responding Windows host by default. IISDetected
+  means IIS component evidence was observed, which can include installation
+  remnants. FullIISServiceRegistered distinguishes the W3SVC web service from
+  management-only components. W3SVCState is a point-in-time service observation;
+  zero workers does not imply IIS is stopped (application pools can be idle).
+  WAS alone is not treated as evidence of IIS.
+
+  FleetSummary combines IIS version, install path, .NET update status and reboot
+  status into one flat row per responding host. Multi-value fields are rendered
+  as deduplicated text for fleet review and CSV export. InstallPathSource states
+  whether paths came from the registry or observed binaries. ExpectedKBs keeps
+  alternative KBs joined with OR within each runtime's requirement.
+
+  Installations reports registry product versions and installation directories.
+  Binaries reports actual observed paths and PE file/product versions. The
+  default System32/SysWOW64 directories are search locations, not proof of an
+  installation. PathWWWRoot is a registry default, not a list of site roots.
+
+  DotNetFramework provides registry context for ASP.NET/.NET Framework triage
+  on detected IIS hosts. These values do not establish which applications use
+  ASP.NET or compromise. Summary fields match installed-update evidence
+  against the embedded MSRC CVE-2026-142748 baseline retrieved 2026-12-11.
+  Unknown OS/framework combinations remain UnknownBaseline. Missing exact KB
+  evidence is not a vulnerability verdict: superseding updates or installation
+  technologies may not appear in these providers. SystemWebVersions reports
+  disk versions for follow-up; it does not inspect the DLLs loaded in memory.
+  Pending-restart indicators are reported separately and do not prove a reboot
+  after installation. No source returns an overall Patched/Safe verdict.
+  IIS Express is outside this artifact's installation scope.
+
+  Run using an elevated native Windows client (normally LocalSystem).
+  The Windows precondition skips other operating systems. Shared-export guards
+  also prevent Windows API calls and result rows if invoked directly on Linux.
+  Review collection logs for access or API failures. NoEvidenceObserved is not
+  proof of absence; offline hosts and failed collections are not negative results.
+
+reference:
+  - https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet
+  - https://docs.velociraptor.app/vql_reference/windows/read_reg_key/
+  - https://docs.velociraptor.app/vql_reference/parsers/parse_pe/
+  - https://docs.velociraptor.app/docs/artifacts/preconditions/
+  - https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748
+  - https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/2026-Dec
+  - https://learn.microsoft.com/en-us/dotnet/framework/install/how-to-determine-which-net-framework-updates-are-installed
+  - https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-quickfixengineering
+
+parameters:
+  - name: OnlyDetected
+    type: bool
+    default: "N"
+    description: Suppress FleetSummary and Inventory rows without IIS evidence. Leave off for coverage auditing.
+
+precondition: |
+  SELECT OS FROM info()
+  WHERE OS = 'windows'
+
+export: |
+  LET HostInfo <= SELECT * FROM info()
+  LET IsWindows <= HostInfo[0].OS = 'windows'
+  LET CollectedAt <= timestamp(epoch=now())
+  // Normalize actual read_reg_key rows: 0.75.5 exposes Key.OSPath and scalar
+  // values. Also accept OSPath/.Data-shaped rows without assuming that schema.
+  // Preserve REG_MULTI_SZ arrays: get(field='Data') on an array would map the
+  // lookup over its elements instead of falling back to the original value.
+  LET RegistryValue(Value) = if(condition=typeof(value=Value) =~ 'Dict|map',
+    then=get(item=Value, field='Data', default=Value), else=Value)
+  LET RegistryKeys(globs) = SELECT *,
+      if(condition=get(item=scope(), field='Key').OSPath,
+        then=get(item=scope(), field='Key').OSPath,
+        else=get(item=scope(), field='OSPath')) AS OSPath
+    FROM if(condition=IsWindows, then={
+      SELECT * FROM read_reg_key(globs=globs) })
+
+  LET OSRegistry <= SELECT OSPath,
+      RegistryValue(Value=get(item=scope(), field='ProductName')) AS ProductName,
+      RegistryValue(Value=get(item=scope(), field='InstallationType')) AS InstallationType,
+      RegistryValue(Value=get(item=scope(), field='CurrentBuildNumber')) AS Build,
+      RegistryValue(Value=get(item=scope(), field='DisplayVersion')) AS DisplayVersion
+    FROM RegistryKeys(globs='HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion')
+
+  // Read both explicit registry views through the normalized row schema.
+  LET IISRegistry <= SELECT OSPath AS RegistryKey,
+      RegistryValue(Value=get(item=scope(), field='VersionString')) AS IISVersion,
+      RegistryValue(Value=get(item=scope(), field='MajorVersion')) AS MajorVersion,
+      RegistryValue(Value=get(item=scope(), field='MinorVersion')) AS MinorVersion,
+      if(condition=RegistryValue(Value=get(item=scope(), field='InstallPath')), then=expand(path=RegistryValue(Value=get(item=scope(), field='InstallPath')))) AS InstallPath,
+      if(condition=RegistryValue(Value=get(item=scope(), field='PathWWWRoot')), then=expand(path=RegistryValue(Value=get(item=scope(), field='PathWWWRoot')))) AS PathWWWRoot
+    FROM RegistryKeys(globs=[
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\InetStp',
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\InetStp'])
+
+  LET WebServiceRegistry <= SELECT OSPath
+    FROM RegistryKeys(globs='HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\W3SVC')
+
+  // Keep the unfiltered result to distinguish an empty match from WMI failure.
+  LET AllServices <= SELECT Name, State, StartMode, PathName, ProcessId
+    FROM if(condition=IsWindows, then={
+      SELECT Name, State, StartMode, PathName, ProcessId
+      FROM wmi(namespace='root/CIMV2',
+        query='SELECT Name, State, StartMode, PathName, ProcessId FROM Win32_Service') })
+  LET IISServices <= SELECT * FROM AllServices
+    WHERE Name =~ '^(?i)(W3SVC|WAS|IISADMIN)$'
+  LET WebService <= SELECT * FROM AllServices WHERE Name =~ '^(?i)W3SVC$'
+
+  LET AllProcesses <= SELECT Pid, Name, Exe
+    FROM if(condition=IsWindows, then={ SELECT Pid, Name, Exe FROM pslist() })
+  LET IISWorkers <= SELECT * FROM AllProcesses
+    WHERE Name =~ '^(?i)(w3wp|inetinfo)\\.exe$'
+
+  LET SearchDirectories <= SELECT InstallPath AS Directory FROM IISRegistry
+    WHERE InstallPath
+  LET BinaryGlobs <= SELECT OSPath AS Directory,
+      OSPath + '\\{w3wp.exe,iiscore.dll,w3svc.dll,inetinfo.exe,appcmd.exe}' AS Pattern
+    FROM chain(
+      registry={ SELECT Directory AS OSPath FROM SearchDirectories },
+      defaults={ SELECT expand(path=_value) AS OSPath
+        FROM foreach(row=['%SystemRoot%\\System32\\inetsrv',
+                          '%SystemRoot%\\SysWOW64\\inetsrv']) })
+
+  LET BinaryFiles <= SELECT OSPath, Name, Size, Mtime
+    FROM if(condition=IsWindows, then={ SELECT * FROM glob(globs=BinaryGlobs.Pattern) })
+    WHERE NOT IsDir
+    GROUP BY OSPath
+
+  LET ServiceRegistered <= len(list=WebServiceRegistry) > 0 OR len(list=WebService) > 0
+  LET Detected <= IsWindows AND (ServiceRegistered OR len(list=IISRegistry) > 0
+      OR len(list=BinaryFiles) > 0 OR len(list=IISWorkers) > 0)
+
+  // Reuse the same registry observations for inventory and security applicability.
+  LET DotNetRegistry <= SELECT CollectedAt, HostInfo[0].Hostname AS Hostname, OSPath AS RegistryKey,
+    RegistryValue(Value=get(item=scope(), field='Version')) AS FrameworkVersion, RegistryValue(Value=get(item=scope(), field='Release')) AS Release,
+    RegistryValue(Value=get(item=scope(), field='Install')) AS Install, RegistryValue(Value=get(item=scope(), field='InstallSuccess')) AS InstallSuccess,
+    RegistryValue(Value=get(item=scope(), field='Servicing')) AS Servicing, RegistryValue(Value=get(item=scope(), field='SP')) AS ServicePack,
+    if(condition=RegistryValue(Value=get(item=scope(), field='InstallPath')), then=expand(path=RegistryValue(Value=get(item=scope(), field='InstallPath')))) AS InstallPath
+  FROM RegistryKeys(globs=[
+    'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v2.0.50727',
+    'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v3.0\\Setup',
+    'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v3.5',
+    'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v4\\{Client,Full}',
+    'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\NET Framework Setup\\NDP\\v2.0.50727',
+    'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\NET Framework Setup\\NDP\\v3.0\\Setup',
+    'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\NET Framework Setup\\NDP\\v3.5',
+    'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\NET Framework Setup\\NDP\\v4\\{Client,Full}'])
+  WHERE Detected
+
+  LET HostOSKey <= if(condition=OSRegistry[0].InstallationType =~ '^Server',
+    then='Server:' + str(str=OSRegistry[0].Build),
+    else=if(condition=OSRegistry[0].InstallationType = 'Client',
+      then='Client:' + if(condition=atoi(string=OSRegistry[0].Build) >= 22000,
+        then=OSRegistry[0].DisplayVersion, else=str(str=OSRegistry[0].Build)),
+      else='Unknown'))
+
+  // CVE-2026-142748, MSRC revision 2.1, retrieved 2026-12-11.
+  // Component KBs come directly from the advisory, including OS-delivered fixes
+  // explicitly listed there. Parent offering KBs are not added as alternatives.
+  LET SecurityBaselines <= parse_json_array(data='''[
+      {"OSKey":"Client:26H1","Runtime":"Net35","CandidateKBs":["KB5138063"],"FixedBuild":"2.0.50727.9192"},
+      {"OSKey":"Client:14393","Runtime":"Net35","CandidateKBs":["KB5134786"],"FixedBuild":"2.0.50727.8990"},
+      {"OSKey":"Client:14393","Runtime":"Net462To472","CandidateKBs":["KB5134786"],"FixedBuild":"4.7.4152.0"},
+      {"OSKey":"Server:14393","Runtime":"Net35","CandidateKBs":["KB5134786"],"FixedBuild":"2.0.50727.8990"},
+      {"OSKey":"Server:14393","Runtime":"Net462To472","CandidateKBs":["KB5134786"],"FixedBuild":"4.7.4152.0"},
+      {"OSKey":"Server:17763","Runtime":"Net35","CandidateKBs":["KB5137290","KB5137289"],"FixedBuild":"2.0.50727.9077"},
+      {"OSKey":"Server:17763","Runtime":"Net462To472","CandidateKBs":["KB5137290"],"FixedBuild":"4.7.4152.0"},
+      {"OSKey":"Client:17763","Runtime":"Net35","CandidateKBs":["KB5137290","KB5137289"],"FixedBuild":"2.0.50727.9077"},
+      {"OSKey":"Client:17763","Runtime":"Net462To472","CandidateKBs":["KB5137290"],"FixedBuild":"4.7.4152.0"},
+      {"OSKey":"Client:17763","Runtime":"Net48","CandidateKBs":["KB5137289"],"FixedBuild":"4.8.4813.0"},
+      {"OSKey":"Server:17763","Runtime":"Net48","CandidateKBs":["KB5137289"],"FixedBuild":"4.8.4813.0"},
+      {"OSKey":"Client:19044","Runtime":"Net35","CandidateKBs":["KB5137288","KB5137285"],"FixedBuild":"2.0.50727.9192"},
+      {"OSKey":"Client:19044","Runtime":"Net48","CandidateKBs":["KB5137288"],"FixedBuild":"4.8.4813.0"},
+      {"OSKey":"Client:19045","Runtime":"Net35","CandidateKBs":["KB5137288","KB5137285"],"FixedBuild":"2.0.50727.9192"},
+      {"OSKey":"Client:19045","Runtime":"Net48","CandidateKBs":["KB5137288"],"FixedBuild":"4.8.4813.0"},
+      {"OSKey":"Server:20348","Runtime":"Net35","CandidateKBs":["KB5137287","KB5137284"],"FixedBuild":"2.0.50727.9192"},
+      {"OSKey":"Server:20348","Runtime":"Net48","CandidateKBs":["KB5137287"],"FixedBuild":"4.8.4813.0"},
+      {"OSKey":"Client:19044","Runtime":"Net481","CandidateKBs":["KB5137285"],"FixedBuild":"4.8.9366.0"},
+      {"OSKey":"Client:19045","Runtime":"Net481","CandidateKBs":["KB5137285"],"FixedBuild":"4.8.9366.0"},
+      {"OSKey":"Client:24H2","Runtime":"Net35","CandidateKBs":["KB5137282"],"FixedBuild":"2.0.50727.9192"},
+      {"OSKey":"Client:24H2","Runtime":"Net481","CandidateKBs":["KB5137282"],"FixedBuild":"4.8.9366.0"},
+      {"OSKey":"Client:25H2","Runtime":"Net35","CandidateKBs":["KB5137282"],"FixedBuild":"2.0.50727.9192"},
+      {"OSKey":"Client:25H2","Runtime":"Net481","CandidateKBs":["KB5137282"],"FixedBuild":"4.8.9366.0"},
+      {"OSKey":"Server:26100","Runtime":"Net35","CandidateKBs":["KB5137282"],"FixedBuild":"2.0.50727.9192"},
+      {"OSKey":"Server:26100","Runtime":"Net481","CandidateKBs":["KB5137282"],"FixedBuild":"4.8.9366.0"},
+      {"OSKey":"Client:26H2","Runtime":"Net35","CandidateKBs":["KB5137299"],"FixedBuild":"2.0.50727.9192"},
+      {"OSKey":"Client:26H2","Runtime":"Net481","CandidateKBs":["KB5137299"],"FixedBuild":"4.8.10011.0"},
+      {"OSKey":"Server:20348","Runtime":"Net481","CandidateKBs":["KB5137284"],"FixedBuild":"4.8.9366.0"},
+      {"OSKey":"Client:14393","Runtime":"Net48","CandidateKBs":["KB5137295"],"FixedBuild":"4.8.4813.0"},
+      {"OSKey":"Server:14393","Runtime":"Net48","CandidateKBs":["KB5137295"],"FixedBuild":"4.8.4813.0"},
+      {"OSKey":"Client:26H1","Runtime":"Net481","CandidateKBs":["KB5137297"],"FixedBuild":"4.8.9366.0"}
+  ]''')
+
+  LET Net35Profiles <= SELECT 'Net35' AS Runtime FROM DotNetRegistry
+    WHERE str(str=RegistryKey) =~ '(?i)v3[.]5$' AND Install = 1
+  LET RuntimeRows = SELECT * FROM chain(
+    net35={ SELECT * FROM Net35Profiles },
+    net4={ SELECT if(condition=Release >= 533320, then='Net481',
+        else=if(condition=Release >= 528040, then='Net48',
+        else=if(condition=Release >= 394802, then='Net462To472',
+          else='UnknownNet4'))) AS Runtime
+      FROM DotNetRegistry
+      WHERE str(str=RegistryKey) =~ '(?i)v4.*Full$' AND (Install = 1 OR Release > 0) },
+    legacy={ SELECT 'UnknownCLR2' AS Runtime FROM DotNetRegistry
+      WHERE str(str=RegistryKey) =~ '(?i)v2[.]0[.]50727$' AND Install = 1
+        AND NOT Net35Profiles })
+  LET RuntimeProfiles <= SELECT Runtime FROM RuntimeRows GROUP BY Runtime
+
+  // QFE does not enumerate every installation technology. Also read the .NET
+  // installed-update registry locations documented by Microsoft.
+  LET InstalledHotfixes <= SELECT HotFixID, InstalledOn, Description
+    FROM if(condition=Detected, then={
+      SELECT HotFixID, InstalledOn, Description
+      FROM wmi(namespace='root/CIMV2',
+        query='SELECT HotFixID, InstalledOn, Description FROM Win32_QuickFixEngineering') })
+  LET RegistryUpdates <= SELECT OSPath AS RegistryKey,
+      upcase(string=parse_string_with_regex(string=str(str=OSPath),
+        regex='(?i)(?P<KB>KB[0-9]+)(?:v[0-9]+)?$').KB) AS KB,
+      RegistryValue(Value=get(item=scope(), field='Installed')) AS InstalledFlag
+    FROM if(condition=Detected, then={
+      SELECT * FROM RegistryKeys(globs=[
+        'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Updates\\*NET Framework*\\KB*',
+        'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Updates\\*NET Framework*\\KB*']) })
+  LET UpdateEvidence <= SELECT * FROM chain(
+    qfe={ SELECT upcase(string=HotFixID) AS KB, 'Win32_QuickFixEngineering' AS EvidenceSource,
+      InstalledOn, NULL AS RegistryKey FROM InstalledHotfixes },
+    registry={ SELECT KB, 'DotNetUpdateRegistry' AS EvidenceSource,
+      NULL AS InstalledOn, RegistryKey FROM RegistryUpdates
+      WHERE KB AND (InstalledFlag = NULL OR InstalledFlag = 1) })
+
+  LET ProfileRules(Profile) = SELECT * FROM if(condition={
+      SELECT * FROM SecurityBaselines WHERE OSKey = HostOSKey AND Runtime = Profile },
+    then={ SELECT * FROM SecurityBaselines WHERE OSKey = HostOSKey AND Runtime = Profile },
+    else={ SELECT HostOSKey AS OSKey, Profile AS Runtime,
+      NULL AS CandidateKBs, NULL AS FixedBuild FROM scope() })
+  // Force a stable array even when a subquery returns zero or one row.
+  LET AssessmentRows <= SELECT *, array(a={
+      SELECT KB, EvidenceSource, RegistryKey, InstalledOn FROM UpdateEvidence
+      WHERE KB IN CandidateKBs })[0] AS MatchedEvidence
+    FROM foreach(row=RuntimeProfiles, query={ SELECT * FROM ProfileRules(Profile=Runtime) })
+  LET UpdateAssessments <= SELECT *,
+      if(condition=NOT CandidateKBs, then='UnknownBaseline',
+        else=if(condition=len(list=MatchedEvidence) > 0,
+          then='InstalledUpdateObserved',
+          else=if(condition=len(list=InstalledHotfixes) = 0 AND len(list=RegistryUpdates) = 0,
+            then='UnknownUpdateEvidence', else='ExpectedKBNotObserved'))) AS UpdateStatus
+    FROM AssessmentRows
+  LET UnmappedProfiles <= SELECT * FROM UpdateAssessments WHERE UpdateStatus = 'UnknownBaseline'
+  LET UnknownUpdateProfiles <= SELECT * FROM UpdateAssessments WHERE UpdateStatus = 'UnknownUpdateEvidence'
+  LET UnobservedUpdates <= SELECT * FROM UpdateAssessments WHERE UpdateStatus = 'ExpectedKBNotObserved'
+  LET DotNetSecurityStatus <= if(condition=NOT Detected, then='NoIISObserved',
+    else=if(condition=len(list=RuntimeProfiles) = 0, then='UnknownFramework',
+    else=if(condition=len(list=UnmappedProfiles) > 0, then='UnknownBaseline',
+    else=if(condition=len(list=UnknownUpdateProfiles) > 0, then='UnknownUpdateEvidence',
+    else=if(condition=len(list=UnobservedUpdates) > 0, then='ExpectedKBNotObserved',
+      else='AllMappedUpdatesObserved')))))
+
+  // These are system-wide pending-restart indicators, not proof of which update
+  // needs a restart. Absence does not prove a post-update reboot occurred.
+  LET RestartParents <= SELECT OSPath FROM if(condition=Detected, then={
+    SELECT * FROM RegistryKeys(globs=[
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing',
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update',
+      'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager']) })
+  LET RestartKeys <= SELECT OSPath FROM if(condition=Detected, then={
+    SELECT * FROM RegistryKeys(globs=[
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending',
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired']) })
+  LET SessionManager <= SELECT RegistryValue(Value=get(item=scope(), field='PendingFileRenameOperations')) AS PendingOps
+    FROM if(condition=Detected, then={ SELECT * FROM RegistryKeys(
+      globs='HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager') })
+  LET PendingRestartIndicators <= SELECT Indicator FROM chain(
+    keys={ SELECT str(str=OSPath) AS Indicator FROM RestartKeys },
+    pendingfiles={ SELECT 'PendingFileRenameOperations' AS Indicator FROM SessionManager WHERE PendingOps })
+  LET RebootStatus <= if(condition=len(list=PendingRestartIndicators) > 0,
+    then='PendingIndicatorsObserved', else=if(condition=len(list=RestartParents) = 3,
+      then='NoPendingIndicatorsObserved', else='Unknown'))
+
+sources:
+  - name: FleetSummary
+    query: |
+      LET Versions <= SELECT IISVersion AS Value FROM IISRegistry
+        WHERE IISVersion GROUP BY Value ORDER BY Value
+      LET RegistryPaths <= SELECT InstallPath AS Value FROM IISRegistry
+        WHERE InstallPath GROUP BY upcase(string=Value) ORDER BY Value
+      LET ObservedPaths <= SELECT str(str=dirname(path=OSPath, path_type='windows')) AS Value
+        FROM BinaryFiles GROUP BY upcase(string=Value) ORDER BY Value
+      LET ExpectedUpdates <= SELECT Runtime + ': ' +
+          if(condition=CandidateKBs, then=join(array=CandidateKBs, sep=' OR '),
+            else='UnknownBaseline') AS Value
+        FROM UpdateAssessments ORDER BY Runtime
+      LET ObservedUpdates <= SELECT KB AS Value FROM foreach(row=UpdateAssessments,
+          query={ SELECT KB FROM foreach(row=MatchedEvidence) })
+        GROUP BY Value ORDER BY Value
+
+      SELECT HostInfo[0].Hostname AS Hostname,
+        if(condition=len(list=Versions) > 0, then=join(array=Versions.Value, sep='; '),
+          else='Unknown') AS IISVersion,
+        if(condition=len(list=RegistryPaths) > 0, then=join(array=RegistryPaths.Value, sep='; '),
+          else=if(condition=len(list=ObservedPaths) > 0,
+            then=join(array=ObservedPaths.Value, sep='; '), else='Unknown')) AS InstallPath,
+        DotNetSecurityStatus AS DotNetUpdateStatus,
+        if(condition=Detected, then=RebootStatus, else='NotAssessed') AS RebootStatus,
+        if(condition=len(list=WebService) > 0, then=WebService[0].State,
+          else=if(condition=ServiceRegistered, then='Unknown',
+            else=if(condition=len(list=AllServices) > 0,
+              then='NotRegistered', else='Unknown'))) AS W3SVCState,
+        Detected AS IISDetected,
+        if(condition=Detected, then='Detected',
+          else=if(condition=len(list=OSRegistry) > 0 AND len(list=AllServices) > 0
+              AND len(list=AllProcesses) > 0,
+            then='NoEvidenceObserved', else='Unknown')) AS DetectionStatus,
+        if(condition=len(list=RegistryPaths) > 0, then='Registry',
+          else=if(condition=len(list=ObservedPaths) > 0,
+            then='ObservedBinaryDirectory', else='Unknown')) AS InstallPathSource,
+        join(array=ExpectedUpdates.Value, sep='; ') AS ExpectedKBs,
+        join(array=ObservedUpdates.Value, sep='; ') AS ObservedKBs,
+        '2026-12-11' AS SecurityBaselineAsOf, CollectedAt
+      FROM scope()
+      WHERE IsWindows AND (NOT OnlyDetected OR Detected)
+
+  - name: Inventory
+    query: |
+      SELECT CollectedAt, HostInfo[0].Hostname AS Hostname,
+        HostInfo[0].OS AS OS, HostInfo[0].Platform AS Platform,
+        HostInfo[0].KernelVersion AS OSBuild, HostInfo[0].Architecture AS ClientArchitecture,
+        Detected AS IISDetected,
+        if(condition=Detected, then='Detected',
+          else=if(condition=len(list=OSRegistry) > 0 AND len(list=AllServices) > 0
+              AND len(list=AllProcesses) > 0,
+            then='NoEvidenceObserved', else='Unknown')) AS DetectionStatus,
+        ServiceRegistered AS FullIISServiceRegistered,
+        if(condition=len(list=WebService) > 0, then=WebService[0].State,
+          else=if(condition=ServiceRegistered, then='Unknown',
+            else=if(condition=len(list=AllServices) > 0,
+              then='NotRegistered', else='Unknown'))) AS W3SVCState,
+        WebService[0].StartMode AS W3SVCStartMode,
+        len(list=IISWorkers) AS WorkerCount,
+        IISWorkers AS WorkerProcesses,
+        IISRegistry.IISVersion AS IISVersions,
+        IISRegistry.InstallPath AS RegistryInstallPaths,
+        BinaryFiles.OSPath AS ObservedBinaryPaths,
+        IISServices AS Services,
+        len(list=OSRegistry) > 0 AS RegistryProbeSucceeded,
+        len(list=AllServices) > 0 AS ServiceEnumerationSucceeded,
+        len(list=AllProcesses) > 0 AS ProcessEnumerationSucceeded,
+        DotNetSecurityStatus AS DotNetUpdateStatus,
+        if(condition=Detected, then=RebootStatus) AS DotNetRebootStatus,
+        '2026-12-11' AS SecurityBaselineAsOf
+      FROM scope()
+      WHERE IsWindows AND (NOT OnlyDetected OR Detected)
+
+  - name: Installations
+    query: |
+      SELECT CollectedAt, HostInfo[0].Hostname AS Hostname, RegistryKey,
+        IISVersion, MajorVersion, MinorVersion, InstallPath, PathWWWRoot
+      FROM IISRegistry
+      WHERE IsWindows
+
+  - name: Binaries
+    query: |
+      LET Versions = SELECT *, parse_pe(file=OSPath).VersionInformation AS PEVersion
+        FROM BinaryFiles
+      SELECT CollectedAt, HostInfo[0].Hostname AS Hostname, OSPath,
+        dirname(path=OSPath) AS BinaryDirectory, Name, Size, Mtime,
+        PEVersion.FileVersion AS FileVersion,
+        PEVersion.ProductVersion AS ProductVersion,
+        PEVersion.ProductName AS ProductName
+      FROM Versions
+      WHERE IsWindows
+
+  - name: DotNetFramework
+    query: |
+      SELECT * FROM DotNetRegistry WHERE IsWindows
+
+  - name: SystemWebVersions
+    query: |
+      SELECT CollectedAt, HostInfo[0].Hostname AS Hostname, OSPath,
+        parse_pe(file=OSPath).VersionInformation.FileVersion AS FileVersion
+      FROM if(condition=IsWindows AND Detected, then={
+        SELECT OSPath FROM glob(globs=expand(path=
+          '%SystemRoot%\\Microsoft.NET\\{Framework,Framework64}\\{v2.0.50727,v4.0.30319}\\System.Web.dll')) })
