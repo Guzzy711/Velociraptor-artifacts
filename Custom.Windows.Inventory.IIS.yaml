@@ -1,5 +1,5 @@
 name: Custom.Windows.Inventory.IIS
-author: Codex
+author: Codex + Guzzy
 type: CLIENT
 description: |
   Inventory full Windows IIS installations across a fleet, including stopped
